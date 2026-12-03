@@ -6,10 +6,12 @@ from torch.utils.data import DataLoader
 
 from main import (
     GameOfLifeDataset,
-    ReverseCNN,
+    ReverseLifeReconciler,
     evaluate_model,
     life_probabilities,
+    local_flip_deltas,
     next_state,
+    reconcile_useful_flips,
     reverse_loss,
     train_model,
 )
@@ -48,19 +50,88 @@ class ReverseLifeTests(unittest.TestCase):
         self.assertTrue(torch.isfinite(probabilities.grad).all())
         self.assertGreater(probabilities.grad.abs().sum().item(), 0)
 
+    def test_local_flip_deltas_matches_brute_force(self):
+        torch.manual_seed(7)
+        for size in (3, 5, 10):
+            candidate = (torch.rand(2, 1, size, size) < 0.35).float()
+            target = (torch.rand(2, 1, size, size) < 0.35).float()
+            _, err_cur, delta_e, _ = local_flip_deltas(candidate, target)
+            base_err = err_cur.sum(dim=(-2, -1))
+            for row in range(size):
+                for col in range(size):
+                    flipped = candidate.clone()
+                    flipped[:, :, row, col] = 1.0 - flipped[:, :, row, col]
+                    new_err = (life_probabilities(flipped) - target).abs().sum(
+                        dim=(-2, -1)
+                    )
+                    torch.testing.assert_close(
+                        delta_e[:, :, row, col], new_err - base_err
+                    )
+
+    def test_reconcile_useful_flips_reduces_error_monotonically(self):
+        torch.manual_seed(7)
+        candidate = (torch.rand(4, 1, 10, 10) < 0.3).float()
+        target = (torch.rand(4, 1, 10, 10) < 0.3).float()
+        _, before_err, _, _ = local_flip_deltas(candidate, target)
+        resolved = reconcile_useful_flips(candidate, target, max_rounds=1)
+        _, after_err, _, _ = local_flip_deltas(resolved, target)
+        # Every single-round parallel batch must strictly reduce or preserve error.
+        self.assertTrue(
+            (after_err.flatten(1).sum(dim=1) <= before_err.flatten(1).sum(dim=1)).all()
+        )
+        # Verify selected flips in a single round are mutually non-conflicting (distance >= 3).
+        flips = (resolved != candidate)
+        for batch in range(4):
+            coords = flips[batch, 0].nonzero(as_tuple=False).tolist()
+            for i, (r1, c1) in enumerate(coords):
+                for r2, c2 in coords[i + 1 :]:
+                    dr = min(abs(r1 - r2), 10 - abs(r1 - r2))
+                    dc = min(abs(c1 - c2), 10 - abs(c1 - c2))
+                    self.assertGreaterEqual(max(dr, dc), 3)
+
     def test_model_preserves_shape_and_wraparound_translation(self):
         torch.manual_seed(7)
-        model = ReverseCNN(channels=8, blocks=2).eval()
-        for size in (5, 10):
-            board = torch.randn(2, 1, size, size)
+        model = ReverseLifeReconciler(
+            channels=8, guess_blocks=2, reconcile_blocks=1
+        ).eval()
+        for size in (3, 5, 10):
+            target = (torch.rand(2, 1, size, size) < 0.3).float()
+            candidate = (torch.rand(2, 1, size, size) < 0.3).float()
+            shift = (2 % size, -1 % size)
             with torch.no_grad():
-                output = model(board)
-                shifted = model(torch.roll(board, (2, -1), dims=(-2, -1)))
-            self.assertEqual(output.shape, board.shape)
+                guess = model(target)
+                guess_shifted = model(torch.roll(target, shift, dims=(-2, -1)))
+                flips, _, _ = model.flip_logits(candidate, target)
+                flips_shifted, _, _ = model.flip_logits(
+                    torch.roll(candidate, shift, dims=(-2, -1)),
+                    torch.roll(target, shift, dims=(-2, -1)),
+                )
+            self.assertEqual(guess.shape, target.shape)
+            self.assertEqual(flips.shape, target.shape)
             torch.testing.assert_close(
-                shifted, torch.roll(output, (2, -1), dims=(-2, -1)),
-                atol=2e-6, rtol=1e-5,
+                guess_shifted,
+                torch.roll(guess, shift, dims=(-2, -1)),
+                atol=2e-6,
+                rtol=1e-5,
             )
+            torch.testing.assert_close(
+                flips_shifted,
+                torch.roll(flips, shift, dims=(-2, -1)),
+                atol=2e-6,
+                rtol=1e-5,
+            )
+
+    def test_reconcile_finds_exact_predecessor_for_blinker(self):
+        torch.manual_seed(7)
+        board = np.zeros((5, 5), dtype=int)
+        board[2, 1:4] = 1
+        target = torch.tensor(next_state(board), dtype=torch.float32)[None, None]
+        model = ReverseLifeReconciler(
+            channels=8, guess_blocks=1, reconcile_blocks=1
+        ).eval()
+        pred = model.reconcile(target, reconcile_steps=32, num_restarts=4)
+        self.assertEqual(pred.shape, target.shape)
+        torch.testing.assert_close(life_probabilities(pred), target)
 
     def test_valid_predecessor_need_not_match_original(self):
         class EmptyPredictor(torch.nn.Module):
@@ -83,22 +154,31 @@ class ReverseLifeTests(unittest.TestCase):
         self.assertEqual(metrics["forward_accuracy"], 1)
         self.assertEqual(metrics["valid_predecessor_rate"], 1)
 
-    def test_training_updates_weights_and_handles_validation(self):
+    def test_training_updates_both_guesser_and_reconciler(self):
         torch.manual_seed(7)
         board = np.zeros((5, 5), dtype=int)
         board[2, 1:4] = 1
         loader = DataLoader(
             GameOfLifeDataset([(next_state(board), board)]), batch_size=1
         )
-        model = ReverseCNN(channels=8, blocks=1)
-        before = model.layers[0].weight.detach().clone()
+        model = ReverseLifeReconciler(
+            channels=8, guess_blocks=1, reconcile_blocks=1
+        )
+        before_guess = model.guess_in.weight.detach().clone()
+        before_rec = model.reconcile_in.weight.detach().clone()
         history = train_model(
-            model, loader, epochs=2, validation_dataloader=loader
+            model,
+            loader,
+            epochs=2,
+            validation_dataloader=loader,
+            val_reconcile_steps=4,
         )
         self.assertEqual(len(history), 2)
         self.assertTrue(np.isfinite(history[0]["loss"]))
-        self.assertFalse(torch.equal(before, model.layers[0].weight))
+        self.assertFalse(torch.equal(before_guess, model.guess_in.weight))
+        self.assertFalse(torch.equal(before_rec, model.reconcile_in.weight))
         self.assertIn("forward_accuracy", history[0])
+        self.assertIn("valid_predecessor_rate", history[0])
 
     def test_loss_has_finite_gradients_for_extreme_logits(self):
         logits = torch.full((2, 1, 5, 5), -100.0, requires_grad=True)

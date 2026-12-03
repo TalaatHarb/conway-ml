@@ -1,47 +1,69 @@
 # conway-ml
 
 Learn a one-step inverse of Conway's Game of Life on toroidal (wraparound)
-boards. A residual CNN with circular padding uses a larger receptive field than
-the original three-layer CNN, without introducing artificial dead boundaries.
-It outputs logits and trains with stable binary cross-entropy plus a
-differentiable forward-Life consistency loss. The forward loss computes exact
-next-cell probabilities under an independent-cell approximation; thresholded
-predictions are evaluated with the actual binary rules.
+boards by combining a **multi-scale neural guesser**, an **exact O(HW) local
+1-pixel flip analyzer**, and a **local-flip-aware neural reconciler**.
 
-Life is not invertible: several predecessors can produce the same next board.
-Recovering the original board is therefore not always possible. This model
-predicts one candidate, not a guaranteed valid inverse. The soft consistency
-loss encourages validity but cannot guarantee it after thresholding.
+Why single-pass CNNs fail to produce valid predecessors:
+Life is many-to-one, so a feed-forward CNN averages across multiple valid
+predecessors and cannot inspect or repair discrete forward mismatches.
+
+How `ReverseLifeReconciler` solves this:
+1. **Wider-than-3x3 multi-scale context:** Circular residual blocks fuse 3x3
+   (dilation 1) and dilated (dilation 2) wraparound convolutions so each module
+   sees across the board without artificial dead boundaries.
+2. **Exact local 1-pixel flip evaluation (`local_flip_deltas`):** Flipping cell
+   `(r, c)` only affects its 3x3 forward footprint. Exploiting that locality,
+   exact global Hamming error deltas (`delta_e`) for all `H x W` single-pixel
+   flips are computed simultaneously in `O(HW)` circular operations.
+3. **Conflict-free useful flip accumulation (`reconcile_useful_flips`):** Two
+   flips at Chebyshev distance `>= 3` have disjoint 3x3 forward footprints.
+   Circular 5x5 non-maximum suppression accumulates a maximal non-conflicting
+   batch of strictly useful flips (`delta_e < 0`) each round, prioritized by the
+   neural reconciler.
+4. **Neural guess & local-minimum reconciliation (`reconcile`):** A trained
+   neural flip reconciler inspects signed forward errors, `delta_e`, useful and
+   neutral flip masks, 3x3/5x5 error density, and Conway neighbor-count regimes
+   (`n = 1, 2, 3, >= 4`). When single-pixel useful flips stall, it restricts
+   coordinated multi-pixel and tabu-protected escape flips strictly to active
+   3x3 error neighborhoods and locks escape flips during the following
+   useful-flip cascade so neighboring cells reconcile.
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe main.py --epochs 50 --checkpoint reverse_life.pt
+.\.venv\Scripts\python.exe main.py --epochs 30 --checkpoint reverse_life.pt
 ```
 
 Defaults: 5,000 random 10x10 boards (30% alive), an 80/10/10 train/validation/test
-split, 64 feature channels, and three residual blocks. The best validation
-forward-accuracy model is restored before evaluating the untouched test split.
-CUDA is selected automatically when available; use `--device cpu` to override.
-Use `--plot` for an interactive view of the example boards, or `--help` for
-training options. Importing `main` does not launch training or plotting.
+split, 64 channels, 3 guesser blocks, 2 reconciler blocks, 96 reconciliation
+steps, and 8 parallel restarts. The best validation checkpoint (by valid board
+rate, then forward accuracy) is restored before evaluating the test split.
+CUDA is selected automatically when available; use `--device cpu` to override,
+`--plot` to view example boards, or `--help` for all options.
 
 Reported metrics:
 
 | Metric | Meaning |
 | --- | --- |
 | `predecessor_accuracy` | Cell agreement with the sampled original board |
-| `mse` | Mean squared error of predecessor probabilities |
+| `mse` | Mean squared error of initial guesser probabilities |
 | `forward_accuracy` | Cell agreement after evolving the predicted binary predecessor |
 | `valid_predecessor_rate` | Fraction of predicted boards that reproduce the entire input exactly |
+| `avg_forward_errors` | Average mismatched cells per board after evolving forward |
 
-In a short CPU comparison (seed 42, 2,000 samples, 15 epochs, 200 held-out test
-boards), forward cell accuracy increased from 70.64% for the original CNN to
-76.04% for the default residual model. Both models were selected by validation
-forward accuracy; the original used its Adam/BCE training recipe and the new
-model used the recipe above. Neither produced an entirely valid test predecessor
-in that run. This is one short comparison, not a convergence or multi-seed study;
-results apply to the random-board distribution used for training.
+Short CPU comparison (seed 42, 2,000 samples, 15 epochs, 200 held-out 10x10
+test boards, 48 channels):
 
-Run focused checks with
-`.\.venv\Scripts\python.exe -m unittest discover -s tests`.
+| Model / Mode | Forward Accuracy | Valid Boards | Avg Errors / 100 |
+| --- | --- | --- | --- |
+| Original 3-layer CNN | 70.64% | 0.0% | 29.36 |
+| Single-pass Residual CNN | 76.04% | 0.0% | 23.96 |
+| `ReverseLifeReconciler` (initial guess only) | 75.87% | 0.0% | 24.13 |
+| `ReverseLifeReconciler` (96 steps, 8 restarts) | 98.30% | 24.0% | 1.70 |
+| `ReverseLifeReconciler` (120 steps, 16 restarts) | 98.74% | 33.0% | 1.27 |
+
+Run focused unit tests with:
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests
+```

@@ -51,37 +51,356 @@ class GameOfLifeDataset(Dataset):
         )
 
 
-class ResidualBlock(nn.Module):
-    def __init__(self, channels):
-        super().__init__()
-        self.layers = nn.Sequential(
-            nn.Conv2d(channels, channels, 3, padding=1, padding_mode="circular"),
-            nn.GroupNorm(1, channels),
-            nn.GELU(),
-            nn.Conv2d(channels, channels, 3, padding=1, padding_mode="circular"),
-            nn.GroupNorm(1, channels),
+def neighbor_counts(grid):
+    """Count the 8 wraparound neighbors for each cell in a (B, 1, H, W) tensor."""
+    total = torch.zeros_like(grid)
+    for row in (-1, 0, 1):
+        for col in (-1, 0, 1):
+            if (row, col) == (0, 0):
+                continue
+            total = total + torch.roll(grid, shifts=(row, col), dims=(-2, -1))
+    return total
+
+
+def local_flip_deltas(candidate, target):
+    """Compute exact global Hamming error delta for every 1-pixel flip in O(HW).
+
+    Flipping cell (r, c) only changes the 3x3 forward footprint around (r, c):
+    cell (r, c) flips its own value while keeping its neighbor count, and its 8
+    neighbors keep their values while shifting neighbor count by +1 or -1.
+    """
+    x_bin = (candidate > 0.5).float()
+    neighbors = neighbor_counts(x_bin)
+    forward = ((neighbors == 3) | ((x_bin > 0.5) & (neighbors == 2))).float()
+    err_cur = (forward - target).abs()
+
+    f_self = ((neighbors == 3) | ((x_bin < 0.5) & (neighbors == 2))).float()
+    d_self = (f_self - target).abs() - err_cur
+
+    n_plus = neighbors + 1
+    f_plus = ((n_plus == 3) | ((x_bin > 0.5) & (n_plus == 2))).float()
+    d_plus = (f_plus - target).abs() - err_cur
+
+    n_minus = neighbors - 1
+    f_minus = ((n_minus == 3) | ((x_bin > 0.5) & (n_minus == 2))).float()
+    d_minus = (f_minus - target).abs() - err_cur
+
+    sum_plus = neighbor_counts(d_plus)
+    sum_minus = neighbor_counts(d_minus)
+    delta_e = d_self + torch.where(x_bin < 0.5, sum_plus, sum_minus)
+    return forward, err_cur, delta_e, neighbors
+
+
+def reconcile_useful_flips(
+    candidate, target, flip_priority=None, locked_mask=None, max_rounds=16
+):
+    """Accumulate useful 1-pixel flips (delta_e < 0) without 3x3 footprint conflicts.
+
+    Two flips at Chebyshev distance >= 3 affect disjoint 3x3 forward footprints.
+    Circular 5x5 non-maximum suppression with deterministic tie-breaking picks
+    a non-conflicting batch each round, strictly reducing total forward error.
+    """
+    x = (candidate > 0.5).float()
+    height, width = x.shape[-2], x.shape[-1]
+    idx = torch.arange(height * width, device=x.device, dtype=x.dtype).view(
+        1, 1, height, width
+    )
+    tie_break = (idx + 1.0) / (height * width + 1.0) * 1e-4
+
+    for _ in range(max_rounds):
+        _, _, delta_e, _ = local_flip_deltas(x, target)
+        useful = delta_e < -0.5
+        if locked_mask is not None:
+            useful = useful & (~locked_mask)
+        if not useful.any():
+            break
+        priority = (
+            torch.zeros_like(delta_e)
+            if flip_priority is None
+            else flip_priority.clamp(0.0, 1.0) * 0.5
         )
+        score = torch.where(
+            useful, -delta_e + priority + tie_break, torch.full_like(delta_e, -1e9)
+        )
+        local_max = F.max_pool2d(
+            F.pad(score, (2, 2, 2, 2), mode="circular"), kernel_size=5, stride=1
+        )
+        selected = useful & (score == local_max)
+        if not selected.any():
+            break
+        x = torch.where(selected, 1.0 - x, x)
+    return x
+
+
+class MultiScaleResBlock(nn.Module):
+    """Circular residual block combining 3x3 local and wider dilated context."""
+
+    def __init__(self, channels, dilation=2):
+        super().__init__()
+        self.local_conv = nn.Conv2d(
+            channels, channels, 3, padding=1, padding_mode="circular"
+        )
+        self.wide_conv = nn.Conv2d(
+            channels,
+            channels,
+            3,
+            padding=dilation,
+            dilation=dilation,
+            padding_mode="circular",
+        )
+        self.norm1 = nn.GroupNorm(1, channels)
+        self.conv2 = nn.Conv2d(
+            channels, channels, 3, padding=1, padding_mode="circular"
+        )
+        self.norm2 = nn.GroupNorm(1, channels)
 
     def forward(self, x):
-        return F.gelu(x + self.layers(x))
+        h = F.gelu(self.norm1(self.local_conv(x) + self.wide_conv(x)))
+        h = self.norm2(self.conv2(h))
+        return F.gelu(x + h)
 
 
-class ReverseCNN(nn.Module):
-    """Fully convolutional residual inverse model; returns predecessor logits."""
+class ReverseLifeReconciler(nn.Module):
+    """Multi-scale guesser paired with a local-flip-aware neural reconciler."""
 
-    def __init__(self, channels=64, blocks=3):
+    def __init__(self, channels=64, guess_blocks=3, reconcile_blocks=2):
         super().__init__()
-        if channels <= 0 or blocks < 1:
-            raise ValueError("channels and blocks must be positive.")
-        self.layers = nn.Sequential(
-            nn.Conv2d(1, channels, 3, padding=1, padding_mode="circular"),
-            nn.GELU(),
-            *(ResidualBlock(channels) for _ in range(blocks)),
-            nn.Conv2d(channels, 1, 1),
+        if channels <= 0 or guess_blocks < 1 or reconcile_blocks < 1:
+            raise ValueError(
+                "channels, guess_blocks, and reconcile_blocks must be positive."
+            )
+        self.channels = channels
+        self.guess_blocks = guess_blocks
+        self.reconcile_blocks = reconcile_blocks
+
+        self.guess_in = nn.Conv2d(2, channels, 3, padding=1, padding_mode="circular")
+        self.guess_body = nn.Sequential(
+            *(MultiScaleResBlock(channels, dilation=2) for _ in range(guess_blocks))
+        )
+        self.guess_head = nn.Conv2d(channels, 1, 1)
+
+        # Diagnostics: target, candidate, forward, signed error, delta_e/9,
+        # useful/neutral masks, 3x3/5x5 error density, neighbor regimes (1,2,3,>=4).
+        self.reconcile_in = nn.Conv2d(
+            13, channels, 3, padding=1, padding_mode="circular"
+        )
+        self.reconcile_body = nn.Sequential(
+            *(
+                MultiScaleResBlock(channels, dilation=2)
+                for _ in range(reconcile_blocks)
+            )
+        )
+        self.reconcile_head = nn.Conv2d(channels, 1, 1)
+
+    def guess_logits(self, target):
+        density = target.mean(dim=(-2, -1), keepdim=True).expand_as(target)
+        h = self.guess_body(
+            F.gelu(self.guess_in(torch.cat([target, density], dim=1)))
+        )
+        return self.guess_head(h)
+
+    def flip_logits(self, candidate, target):
+        x_bin = (candidate > 0.5).float()
+        forward, err_cur, delta_e, neighbors = local_flip_deltas(x_bin, target)
+        signed_err = forward - target
+        useful = (delta_e < -0.5).float()
+        neutral = (delta_e.abs() < 0.5).float()
+        err_3x3 = (err_cur + neighbor_counts(err_cur)) / 9.0
+        err_5x5 = F.avg_pool2d(
+            F.pad(err_cur, (2, 2, 2, 2), mode="circular"), kernel_size=5, stride=1
+        )
+        features = torch.cat(
+            [
+                target,
+                x_bin,
+                forward,
+                signed_err,
+                delta_e / 9.0,
+                useful,
+                neutral,
+                err_3x3,
+                err_5x5,
+                (neighbors == 1).float(),
+                (neighbors == 2).float(),
+                (neighbors == 3).float(),
+                (neighbors >= 4).float(),
+            ],
+            dim=1,
+        )
+        h = self.reconcile_body(F.gelu(self.reconcile_in(features)))
+        return self.reconcile_head(h), err_cur, delta_e
+
+    def forward(self, target):
+        return self.guess_logits(target)
+
+    @torch.no_grad()
+    def reconcile(
+        self, target, reconcile_steps=96, num_restarts=8, use_neural=True
+    ):
+        """Predict initial guesses and reconcile local flip conflicts to satisfy Life."""
+        if reconcile_steps < 0 or num_restarts < 1:
+            raise ValueError(
+                "reconcile_steps must be nonnegative and num_restarts >= 1."
+            )
+        batch_size, _, height, width = target.shape
+        device = target.device
+        y_exp = target.repeat_interleave(num_restarts, dim=0)
+
+        if use_neural:
+            init_probs = self.guess_logits(target).sigmoid().repeat_interleave(
+                num_restarts, dim=0
+            )
+            x_det = (init_probs > 0.5).float()
+            if num_restarts == 1:
+                x = x_det
+            else:
+                x_samp = torch.bernoulli(init_probs.clamp(0.05, 0.95))
+                is_first = (
+                    torch.arange(batch_size * num_restarts, device=device)
+                    % num_restarts
+                    == 0
+                ).view(-1, 1, 1, 1)
+                x = torch.where(is_first, x_det, x_samp)
+            cached_priority = self.flip_logits(x, y_exp)[0].sigmoid()
+        else:
+            x = (torch.rand_like(y_exp) < 0.3).float()
+            cached_priority = torch.full_like(x, 0.5)
+
+        x = reconcile_useful_flips(
+            x,
+            y_exp,
+            flip_priority=cached_priority if use_neural else None,
+            max_rounds=16,
         )
 
-    def forward(self, x):
-        return self.layers(x)
+        best_x = x.clone()
+        _, err, _, _ = local_flip_deltas(best_x, y_exp)
+        best_err = err.flatten(1).sum(dim=1)
+
+        idx = torch.arange(height * width, device=device, dtype=target.dtype).view(
+            1, 1, height, width
+        )
+        tie_break = (idx + 1.0) / (height * width + 1.0) * 1e-4
+        tabu = torch.zeros_like(x)
+        stagnation = torch.zeros(
+            batch_size * num_restarts, device=device, dtype=torch.long
+        )
+
+        for step in range(reconcile_steps):
+            board_solved = (best_err.view(batch_size, num_restarts) == 0).any(dim=1)
+            if board_solved.all():
+                break
+
+            active_mask = (~board_solved).repeat_interleave(num_restarts)
+            act_idx = active_mask.nonzero(as_tuple=False).squeeze(-1)
+            x_act = x[act_idx]
+            y_act = y_exp[act_idx]
+            tabu_act = tabu[act_idx]
+            stag_act = stagnation[act_idx]
+            best_err_act = best_err[act_idx]
+            best_x_act = best_x[act_idx]
+
+            _, err_cur, delta_e, _ = local_flip_deltas(x_act, y_act)
+            err_sum = err_cur.flatten(1).sum(dim=1)
+
+            if use_neural and (step % 6 == 0):
+                f_logits, _, _ = self.flip_logits(x_act, y_act)
+                cached_priority[act_idx] = f_logits.sigmoid()
+            f_act = cached_priority[act_idx]
+
+            # Coordinated multi-pixel neural reconciliation within active 3x3 error zones.
+            if use_neural and (step % 12 == 0):
+                near_err = (err_cur + neighbor_counts(err_cur)) > 0.5
+                neural_flips = near_err & (f_act > 0.55)
+                if neural_flips.any():
+                    x_try = torch.where(neural_flips, 1.0 - x_act, x_act)
+                    x_try = reconcile_useful_flips(
+                        x_try, y_act, flip_priority=f_act, max_rounds=8
+                    )
+                    _, e_try, _, _ = local_flip_deltas(x_try, y_act)
+                    e_try_sum = e_try.flatten(1).sum(dim=1)
+                    improved = e_try_sum < err_sum
+                    if improved.any():
+                        x_act = torch.where(
+                            improved.view(-1, 1, 1, 1), x_try, x_act
+                        )
+                        err_sum = torch.where(improved, e_try_sum, err_sum)
+                        better = err_sum < best_err_act
+                        best_x_act = torch.where(
+                            better.view(-1, 1, 1, 1), x_act, best_x_act
+                        )
+                        best_err_act = torch.where(better, err_sum, best_err_act)
+                        stag_act = torch.where(
+                            better, torch.zeros_like(stag_act), stag_act
+                        )
+                        _, err_cur, delta_e, _ = local_flip_deltas(x_act, y_act)
+
+            # Tabu-protected escape flip restricted to active 3x3 error neighborhoods.
+            near_err = (err_cur + neighbor_counts(err_cur)) > 0.5
+            max_de = torch.where(
+                stag_act > 6,
+                torch.full_like(err_sum, 3.5),
+                torch.full_like(err_sum, 2.5),
+            ).view(-1, 1, 1, 1)
+            eligible = near_err & (delta_e <= max_de)
+
+            noise = torch.rand_like(x_act) * 0.6
+            move_score = (
+                f_act * 1.8 - delta_e * 0.65 - tabu_act * 1.5 + noise + tie_break
+            )
+            masked = torch.where(
+                eligible, move_score, torch.full_like(move_score, -1e9)
+            )
+            local_max = F.max_pool2d(
+                F.pad(masked, (2, 2, 2, 2), mode="circular"),
+                kernel_size=5,
+                stride=1,
+            )
+            chosen = eligible & (masked == local_max)
+
+            x_next = torch.where(chosen, 1.0 - x_act, x_act)
+            # Keep escape flips locked during the cascade so neighbors reconcile.
+            x_next = reconcile_useful_flips(
+                x_next,
+                y_act,
+                flip_priority=f_act if use_neural else None,
+                locked_mask=chosen,
+                max_rounds=8,
+            )
+
+            _, e_next, _, _ = local_flip_deltas(x_next, y_act)
+            e_next_sum = e_next.flatten(1).sum(dim=1)
+
+            accept = (e_next_sum <= err_sum + 2) | (stag_act > 4)
+            x_act = torch.where(accept.view(-1, 1, 1, 1), x_next, x_act)
+            new_err_sum = torch.where(accept, e_next_sum, err_sum)
+
+            better = new_err_sum < best_err_act
+            best_x_act = torch.where(better.view(-1, 1, 1, 1), x_act, best_x_act)
+            best_err_act = torch.where(better, new_err_sum, best_err_act)
+            stag_act = torch.where(
+                better, torch.zeros_like(stag_act), stag_act + 1
+            )
+            tabu_act = torch.clamp(tabu_act * 0.65 + chosen.float(), 0.0, 3.0)
+
+            drifted = (new_err_sum > best_err_act + 4) | (stag_act > 16)
+            if drifted.any():
+                x_act = torch.where(drifted.view(-1, 1, 1, 1), best_x_act, x_act)
+                stag_act = torch.where(drifted, torch.zeros_like(stag_act), stag_act)
+                tabu_act = torch.where(
+                    drifted.view(-1, 1, 1, 1), tabu_act * 0.25, tabu_act
+                )
+
+            x[act_idx] = x_act
+            best_x[act_idx] = best_x_act
+            best_err[act_idx] = best_err_act
+            stagnation[act_idx] = stag_act
+            tabu[act_idx] = tabu_act
+
+        best_x = best_x.view(batch_size, num_restarts, 1, height, width)
+        best_err = best_err.view(batch_size, num_restarts)
+        winners = best_err.argmin(dim=1)
+        return best_x[torch.arange(batch_size, device=device), winners]
 
 
 def life_probabilities(probabilities):
@@ -118,8 +437,10 @@ def reverse_loss(logits, current_grid, next_grid, consistency_weight=0.2):
     return reconstruction + consistency_weight * consistency
 
 
-def evaluate_model(model, dataloader):
-    """Measure recovery and validity of thresholded predecessors on unseen data."""
+def evaluate_model(
+    model, dataloader, reconcile_steps=96, num_restarts=8, use_reconcile=True
+):
+    """Measure predecessor recovery and forward validity on unseen boards."""
     device = next(model.parameters()).device
     was_training = model.training
     model.eval()
@@ -128,6 +449,7 @@ def evaluate_model(model, dataloader):
         "mse": 0.0,
         "forward_accuracy": 0.0,
         "valid_predecessor_rate": 0.0,
+        "avg_forward_errors": 0.0,
     }
     total_samples = 0
     with torch.no_grad():
@@ -135,7 +457,14 @@ def evaluate_model(model, dataloader):
             next_grid = next_grid.unsqueeze(1).to(device)
             current_grid = current_grid.unsqueeze(1).to(device)
             probabilities = model(next_grid).sigmoid()
-            predicted = (probabilities > 0.5).float()
+            if use_reconcile and hasattr(model, "reconcile"):
+                predicted = model.reconcile(
+                    next_grid,
+                    reconcile_steps=reconcile_steps,
+                    num_restarts=num_restarts,
+                )
+            else:
+                predicted = (probabilities > 0.5).float()
             evolved = life_probabilities(predicted)
             batch_size = next_grid.size(0)
             totals["predecessor_accuracy"] += (
@@ -151,6 +480,9 @@ def evaluate_model(model, dataloader):
             totals["valid_predecessor_rate"] += (
                 matches.flatten(1).all(dim=1).sum().item()
             )
+            totals["avg_forward_errors"] += (
+                (~matches).float().flatten(1).sum(dim=1).sum().item()
+            )
             total_samples += batch_size
     model.train(was_training)
     if total_samples == 0:
@@ -161,10 +493,11 @@ def evaluate_model(model, dataloader):
 def train_model(
     model,
     dataloader,
-    epochs=10,
-    lr=0.001,
+    epochs=30,
+    lr=0.002,
     validation_dataloader=None,
-    consistency_weight=0.2,
+    consistency_weight=0.3,
+    val_reconcile_steps=16,
 ):
     if epochs <= 0 or lr <= 0 or consistency_weight < 0:
         raise ValueError("epochs/lr must be positive; consistency_weight nonnegative.")
@@ -173,7 +506,7 @@ def train_model(
     device = next(model.parameters()).device
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
-    best_score = -1.0
+    best_score = (-1.0, -1.0)
     best_state = None
     history = []
     for epoch in range(epochs):
@@ -184,9 +517,40 @@ def train_model(
             next_grid = next_grid.unsqueeze(1).to(device)
             current_grid = current_grid.unsqueeze(1).to(device)
             optimizer.zero_grad(set_to_none=True)
-            loss = reverse_loss(
-                model(next_grid), current_grid, next_grid, consistency_weight
+
+            guess_logits = model.guess_logits(next_grid)
+            loss_guess = reverse_loss(
+                guess_logits, current_grid, next_grid, consistency_weight
             )
+
+            with torch.no_grad():
+                rates = torch.empty(
+                    (next_grid.size(0), 1, 1, 1), device=device
+                ).uniform_(0.02, 0.20)
+                corrupt_mask = (torch.rand_like(current_grid) < rates).float()
+                corrupted = (current_grid - corrupt_mask).abs()
+                post_flip = reconcile_useful_flips(
+                    (guess_logits.detach().sigmoid() > 0.5).float(),
+                    next_grid,
+                    max_rounds=8,
+                )
+
+            flip_corrupt, _, _ = model.flip_logits(corrupted, next_grid)
+            loss_corrupt = F.binary_cross_entropy_with_logits(
+                flip_corrupt, (corrupted != current_grid).float()
+            )
+
+            flip_guess, _, _ = model.flip_logits(post_flip, next_grid)
+            p_flip = flip_guess.sigmoid()
+            soft_repaired = post_flip * (1.0 - p_flip) + (1.0 - post_flip) * p_flip
+            loss_repair = 0.5 * F.binary_cross_entropy_with_logits(
+                flip_guess, (post_flip != current_grid).float()
+            ) + F.binary_cross_entropy(
+                life_probabilities(soft_repaired).clamp(1e-6, 1 - 1e-6),
+                next_grid,
+            )
+
+            loss = loss_guess + loss_corrupt + loss_repair
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             optimizer.step()
@@ -196,13 +560,23 @@ def train_model(
         metrics = {"loss": total_loss / total_samples}
         message = f"Epoch {epoch + 1}/{epochs}, loss: {metrics['loss']:.4f}"
         if validation_dataloader is not None:
-            metrics.update(evaluate_model(model, validation_dataloader))
-            score = metrics["forward_accuracy"]
+            metrics.update(
+                evaluate_model(
+                    model,
+                    validation_dataloader,
+                    reconcile_steps=val_reconcile_steps,
+                    num_restarts=1,
+                )
+            )
+            score = (
+                metrics["valid_predecessor_rate"],
+                metrics["forward_accuracy"],
+            )
             if score > best_score:
                 best_score = score
                 best_state = copy.deepcopy(model.state_dict())
             message += (
-                f", validation forward accuracy: {score:.4f}"
+                f", val forward acc: {metrics['forward_accuracy']:.4f}"
                 f", valid boards: {metrics['valid_predecessor_rate']:.4f}"
             )
         history.append(metrics)
@@ -236,15 +610,20 @@ def visualize_sequence(sequence):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Learn a one-step inverse of Life.")
+    parser = argparse.ArgumentParser(
+        description="Learn a one-step inverse of Life via neural guess and local flip reconciliation."
+    )
     parser.add_argument("--samples", type=int, default=5000)
     parser.add_argument("--grid-size", type=int, default=10)
     parser.add_argument("--batch-size", type=int, default=64)
-    parser.add_argument("--epochs", type=int, default=50)
-    parser.add_argument("--lr", type=float, default=0.001)
+    parser.add_argument("--epochs", type=int, default=30)
+    parser.add_argument("--lr", type=float, default=0.002)
     parser.add_argument("--channels", type=int, default=64)
-    parser.add_argument("--blocks", type=int, default=3)
-    parser.add_argument("--consistency-weight", type=float, default=0.2)
+    parser.add_argument("--guess-blocks", type=int, default=3)
+    parser.add_argument("--reconcile-blocks", type=int, default=2)
+    parser.add_argument("--reconcile-steps", type=int, default=96)
+    parser.add_argument("--restarts", type=int, default=8)
+    parser.add_argument("--consistency-weight", type=float, default=0.3)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     parser.add_argument("--checkpoint", help="Optional path to save trained weights.")
@@ -254,8 +633,10 @@ def main():
         parser.error("Need at least 10 samples, grid size >= 3, and batch size >= 1.")
     if args.epochs < 1 or args.lr <= 0 or args.consistency_weight < 0:
         parser.error("epochs/lr must be positive; consistency-weight nonnegative.")
-    if args.channels < 1 or args.blocks < 1:
-        parser.error("channels and blocks must be positive.")
+    if args.channels < 1 or args.guess_blocks < 1 or args.reconcile_blocks < 1:
+        parser.error("channels, guess-blocks, and reconcile-blocks must be positive.")
+    if args.reconcile_steps < 0 or args.restarts < 1:
+        parser.error("reconcile-steps must be nonnegative and restarts >= 1.")
     if args.device == "cuda" and not torch.cuda.is_available():
         parser.error("CUDA was requested but is unavailable.")
 
@@ -282,7 +663,9 @@ def main():
     test_loader = DataLoader(
         GameOfLifeDataset(dataset[validation_end:]), batch_size=args.batch_size
     )
-    model = ReverseCNN(args.channels, args.blocks).to(device)
+    model = ReverseLifeReconciler(
+        args.channels, args.guess_blocks, args.reconcile_blocks
+    ).to(device)
     train_model(
         model,
         train_loader,
@@ -291,8 +674,19 @@ def main():
         validation_dataloader=validation_loader,
         consistency_weight=args.consistency_weight,
     )
-    print("\nHeld-out test metrics (best validation model):")
-    for name, value in evaluate_model(model, test_loader).items():
+    print("\nHeld-out test metrics (initial neural guess only):")
+    for name, value in evaluate_model(
+        model, test_loader, use_reconcile=False
+    ).items():
+        print(f"{name}: {value:.4f}")
+    print("\nHeld-out test metrics (neural guess + local flip reconciliation):")
+    for name, value in evaluate_model(
+        model,
+        test_loader,
+        reconcile_steps=args.reconcile_steps,
+        num_restarts=args.restarts,
+        use_reconcile=True,
+    ).items():
         print(f"{name}: {value:.4f}")
     if args.checkpoint:
         torch.save(
@@ -307,11 +701,22 @@ def main():
         input_tensor = torch.tensor(
             test_next_grid, dtype=torch.float32, device=device
         )[None, None]
-        predicted = (model(input_tensor).sigmoid() > 0.5)[0, 0].cpu().numpy()
+        predicted = (
+            model.reconcile(
+                input_tensor,
+                reconcile_steps=args.reconcile_steps,
+                num_restarts=args.restarts,
+            )[0, 0]
+            .cpu()
+            .numpy()
+        )
     print("\nNext board (input):\n", test_next_grid)
     print("Original predecessor:\n", test_current_grid)
     print("Predicted predecessor:\n", predicted.astype(int))
-    print("Predicted predecessor evolved forward:\n", next_state(predicted).astype(int))
+    print(
+        "Predicted predecessor evolved forward:\n",
+        next_state(predicted).astype(int),
+    )
     if args.plot:
         visualize_sequence(
             [test_current_grid, test_next_grid, predicted, next_state(predicted)]
