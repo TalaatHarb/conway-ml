@@ -7,9 +7,14 @@ import torch
 from torch.utils.data import DataLoader
 
 from main import (
+    BitsetToroidalSolver,
     GameOfLifeDataset,
     ReverseLifeReconciler,
+    apply_d4_augmentation,
     evaluate_model,
+    evaluate_multistep_rollback,
+    generate_pattern_dataset,
+    generate_trajectory_dataset,
     life_probabilities,
     load_checkpoint,
     local_flip_deltas,
@@ -18,6 +23,7 @@ from main import (
     reverse_loss,
     sample_local_patch_corruption,
     save_checkpoint,
+    solve_board_bitset,
     train_model,
 )
 
@@ -233,6 +239,92 @@ class ReverseLifeTests(unittest.TestCase):
         self.assertTrue(torch.isfinite(loss))
         self.assertTrue(torch.isfinite(logits.grad).all())
         self.assertGreater(logits.grad.abs().sum().item(), 0)
+
+    def test_pattern_and_trajectory_datasets_satisfy_forward_life(self):
+        patterns = generate_pattern_dataset(8, 10, min_motifs=2, max_motifs=4, seed=11)
+        self.assertEqual(len(patterns), 8)
+        for nxt, cur in patterns:
+            self.assertEqual(nxt.shape, (10, 10))
+            np.testing.assert_array_equal(next_state(cur), nxt)
+
+        trajs = generate_trajectory_dataset(12, 10, dataset_type="mixed", seed=12)
+        self.assertEqual(len(trajs), 12)
+        for s_t, s_tm1, s_tm2, has_tm2 in trajs:
+            np.testing.assert_array_equal(next_state(s_tm1), s_t)
+            if has_tm2 > 0.5:
+                np.testing.assert_array_equal(next_state(s_tm2), s_tm1)
+
+    def test_bitset_toroidal_solver_finds_exact_predecessor_across_sizes(self):
+        rng = np.random.default_rng(19)
+        for size in (3, 5, 10):
+            board = (
+                generate_pattern_dataset(1, size, min_motifs=2, max_motifs=3, seed=size)[0][1]
+                if size >= 5
+                else rng.integers(0, 2, (size, size))
+            )
+            target = next_state(board)
+            probs = np.where(board == 1, 0.85, 0.15).astype(np.float32)
+            sol, ok = solve_board_bitset(target, probs)
+            self.assertTrue(ok)
+            np.testing.assert_array_equal(next_state(sol.astype(np.int64)), target)
+
+        with self.assertRaises(ValueError):
+            BitsetToroidalSolver(13)
+
+    def test_two_step_lookback_model_equivariance_training_and_checkpoint(self):
+        torch.manual_seed(7)
+        model = ReverseLifeReconciler(
+            channels=8, guess_blocks=2, reconcile_blocks=1, lookback_blocks=1
+        ).eval()
+        target = (torch.rand(2, 1, 6, 6) < 0.3).float()
+        shift = (2, -1)
+        with torch.no_grad():
+            g1, lb1 = model.forward_with_lookback(target)
+            g2, lb2 = model.forward_with_lookback(
+                torch.roll(target, shift, dims=(-2, -1))
+            )
+        torch.testing.assert_close(
+            g2, torch.roll(g1, shift, dims=(-2, -1)), atol=2e-6, rtol=1e-5
+        )
+        torch.testing.assert_close(
+            lb2, torch.roll(lb1, shift, dims=(-2, -1)), atol=2e-6, rtol=1e-5
+        )
+
+        trajs = generate_trajectory_dataset(4, 6, dataset_type="patterns", seed=5)
+        loader = DataLoader(GameOfLifeDataset(trajs), batch_size=2)
+        before_lb = model.lookback_in.weight.detach().clone()
+        before_g = model.guess_in.weight.detach().clone()
+        train_model(model, loader, epochs=1, d4_augment=True)
+        self.assertFalse(torch.equal(before_lb, model.lookback_in.weight))
+        self.assertFalse(torch.equal(before_g, model.guess_in.weight))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ckpt_path = os.path.join(tmpdir, "lb.pt")
+            save_checkpoint(model, ckpt_path)
+            loaded, cfg = load_checkpoint(ckpt_path)
+            self.assertEqual(loaded.lookback_blocks, 1)
+            self.assertEqual(cfg["lookback_blocks"], 1)
+
+    def test_hybrid_solve_fallback_large_grid_and_multistep_rollback(self):
+        torch.manual_seed(7)
+        model = ReverseLifeReconciler(
+            channels=8, guess_blocks=1, reconcile_blocks=1, lookback_blocks=1
+        ).eval()
+        # 14x14 exceeds bitset width limit (12) -> seamlessly falls back to reconcile.
+        large_target = torch.zeros((1, 1, 14, 14))
+        large_target[0, 0, 5, 5:8] = 1.0
+        large_pred = model.solve(
+            large_target, solver="hybrid", reconcile_steps=4, num_restarts=1
+        )
+        self.assertEqual(large_pred.shape, large_target.shape)
+
+        # Blinker oscillator replays forward cleanly across 3 backward steps.
+        blinker = np.zeros((5, 5), dtype=np.int64)
+        blinker[2, 1:4] = 1
+        rates = evaluate_multistep_rollback(
+            model, [blinker], steps_back=3, solver="hybrid"
+        )
+        self.assertEqual(rates, [1.0, 1.0, 1.0])
 
 
 if __name__ == "__main__":
