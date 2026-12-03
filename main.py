@@ -1,5 +1,6 @@
 import argparse
 import copy
+import os
 
 import numpy as np
 import torch
@@ -564,6 +565,48 @@ def evaluate_model(
     return {name: value / total_samples for name, value in totals.items()}
 
 
+def save_checkpoint(model, path, config=None):
+    """Save model weights and architecture config atomically."""
+    merged_config = dict(config) if config is not None else {}
+    merged_config.update(
+        {
+            "channels": model.channels,
+            "guess_blocks": model.guess_blocks,
+            "reconcile_blocks": model.reconcile_blocks,
+        }
+    )
+    tmp_path = f"{path}.tmp"
+    torch.save(
+        {"model_state_dict": model.state_dict(), "config": merged_config},
+        tmp_path,
+    )
+    os.replace(tmp_path, path)
+
+
+def load_checkpoint(path, device="cpu"):
+    """Load a saved ReverseLifeReconciler checkpoint."""
+    checkpoint = torch.load(path, map_location=device, weights_only=True)
+    if not isinstance(checkpoint, dict) or "model_state_dict" not in checkpoint:
+        raise ValueError(f"Checkpoint at '{path}' is missing 'model_state_dict'.")
+    config = checkpoint.get("config") or {}
+    required_keys = ("channels", "guess_blocks", "reconcile_blocks")
+    if not all(key in config for key in required_keys):
+        raise ValueError(
+            f"Checkpoint at '{path}' is incompatible with ReverseLifeReconciler "
+            "(missing architecture metadata); train a new checkpoint first."
+        )
+    model = ReverseLifeReconciler(
+        config["channels"], config["guess_blocks"], config["reconcile_blocks"]
+    ).to(device)
+    try:
+        model.load_state_dict(checkpoint["model_state_dict"])
+    except RuntimeError as exc:
+        raise ValueError(
+            f"Checkpoint weights at '{path}' do not match ReverseLifeReconciler: {exc}"
+        ) from exc
+    return model, config
+
+
 def train_model(
     model,
     dataloader,
@@ -572,6 +615,7 @@ def train_model(
     validation_dataloader=None,
     consistency_weight=0.3,
     val_reconcile_steps=16,
+    preserve_initial_best=False,
 ):
     if epochs <= 0 or lr <= 0 or consistency_weight < 0:
         raise ValueError("epochs/lr must be positive; consistency_weight nonnegative.")
@@ -582,6 +626,22 @@ def train_model(
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
     best_score = (-1.0, -1.0)
     best_state = None
+    if preserve_initial_best and validation_dataloader is not None:
+        init_metrics = evaluate_model(
+            model,
+            validation_dataloader,
+            reconcile_steps=val_reconcile_steps,
+            num_restarts=1,
+        )
+        best_score = (
+            init_metrics["valid_predecessor_rate"],
+            init_metrics["forward_accuracy"],
+        )
+        best_state = copy.deepcopy(model.state_dict())
+        print(
+            f"Baseline checkpoint val forward acc: {init_metrics['forward_accuracy']:.4f}, "
+            f"valid boards: {init_metrics['valid_predecessor_rate']:.4f}"
+        )
     history = []
     for epoch in range(epochs):
         model.train()
@@ -720,11 +780,22 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     parser.add_argument("--checkpoint", help="Optional path to save trained weights.")
+    parser.add_argument(
+        "--load-checkpoint",
+        help="Optional path to load a saved checkpoint to resume training or evaluate.",
+    )
+    parser.add_argument(
+        "--eval-only",
+        action="store_true",
+        help="Skip training and only evaluate/predict (requires --load-checkpoint).",
+    )
     parser.add_argument("--plot", action="store_true")
     args = parser.parse_args()
     if args.samples < 10 or args.grid_size < 3 or args.batch_size < 1:
         parser.error("Need at least 10 samples, grid size >= 3, and batch size >= 1.")
-    if args.epochs < 1 or args.lr <= 0 or args.consistency_weight < 0:
+    if args.eval_only and not args.load_checkpoint:
+        parser.error("--eval-only requires --load-checkpoint.")
+    if (not args.eval_only and args.epochs < 1) or args.lr <= 0 or args.consistency_weight < 0:
         parser.error("epochs/lr must be positive; consistency-weight nonnegative.")
     if args.channels < 1 or args.guess_blocks < 1 or args.reconcile_blocks < 1:
         parser.error("channels, guess-blocks, and reconcile-blocks must be positive.")
@@ -756,17 +827,36 @@ def main():
     test_loader = DataLoader(
         GameOfLifeDataset(dataset[validation_end:]), batch_size=args.batch_size
     )
-    model = ReverseLifeReconciler(
-        args.channels, args.guess_blocks, args.reconcile_blocks
-    ).to(device)
-    train_model(
-        model,
-        train_loader,
-        epochs=args.epochs,
-        lr=args.lr,
-        validation_dataloader=validation_loader,
-        consistency_weight=args.consistency_weight,
-    )
+    if args.load_checkpoint:
+        try:
+            model, loaded_config = load_checkpoint(
+                args.load_checkpoint, device=device
+            )
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+        args.channels = model.channels
+        args.guess_blocks = model.guess_blocks
+        args.reconcile_blocks = model.reconcile_blocks
+        print(
+            f"Loaded checkpoint from {args.load_checkpoint} "
+            f"(channels={model.channels}, guess_blocks={model.guess_blocks}, "
+            f"reconcile_blocks={model.reconcile_blocks})"
+        )
+    else:
+        model = ReverseLifeReconciler(
+            args.channels, args.guess_blocks, args.reconcile_blocks
+        ).to(device)
+
+    if not args.eval_only:
+        train_model(
+            model,
+            train_loader,
+            epochs=args.epochs,
+            lr=args.lr,
+            validation_dataloader=validation_loader,
+            consistency_weight=args.consistency_weight,
+            preserve_initial_best=bool(args.load_checkpoint),
+        )
     print("\nHeld-out test metrics (initial neural guess only):")
     for name, value in evaluate_model(
         model, test_loader, use_reconcile=False
@@ -782,10 +872,7 @@ def main():
     ).items():
         print(f"{name}: {value:.4f}")
     if args.checkpoint:
-        torch.save(
-            {"model_state_dict": model.state_dict(), "config": vars(args)},
-            args.checkpoint,
-        )
+        save_checkpoint(model, args.checkpoint, config=vars(args))
         print(f"Saved model to {args.checkpoint}")
 
     test_next_grid, test_current_grid = dataset[validation_end]

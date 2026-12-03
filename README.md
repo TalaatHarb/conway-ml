@@ -37,6 +37,26 @@ python -m venv .venv
 .\.venv\Scripts\python.exe main.py --epochs 30 --checkpoint reverse_life.pt
 ```
 
+Saving, resuming, and evaluating checkpoints:
+- `--checkpoint PATH`: Save the best validation model weights and architecture
+  metadata atomically to `PATH`.
+- `--load-checkpoint PATH`: Load a saved `ReverseLifeReconciler` checkpoint to
+  continue training (preserving the checkpoint's baseline validation score so
+  fine-tuning will not regress it) or run evaluation. Architecture dimensions
+  (`channels`, `guess_blocks`, `reconcile_blocks`) are restored automatically.
+- `--eval-only`: Skip training and evaluate/predict directly from
+  `--load-checkpoint`.
+
+Resume training from a checkpoint and overwrite that same checkpoint when done:
+```powershell
+.\.venv\Scripts\python.exe main.py --load-checkpoint reverse_life.pt --checkpoint reverse_life.pt --epochs 15 --lr 0.001
+```
+
+Evaluate a saved checkpoint without retraining:
+```powershell
+.\.venv\Scripts\python.exe main.py --load-checkpoint reverse_life.pt --eval-only --reconcile-steps 120 --restarts 16
+```
+
 Defaults: 5,000 random 10x10 boards (30% alive), an 80/10/10 train/validation/test
 split, 64 channels, 3 guesser blocks, 2 reconciler blocks, 96 reconciliation
 steps, and 8 parallel restarts. The best validation checkpoint (by valid board

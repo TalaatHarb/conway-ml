@@ -1,3 +1,5 @@
+import os
+import tempfile
 import unittest
 
 import numpy as np
@@ -9,11 +11,13 @@ from main import (
     ReverseLifeReconciler,
     evaluate_model,
     life_probabilities,
+    load_checkpoint,
     local_flip_deltas,
     next_state,
     reconcile_useful_flips,
     reverse_loss,
     sample_local_patch_corruption,
+    save_checkpoint,
     train_model,
 )
 
@@ -189,6 +193,36 @@ class ReverseLifeTests(unittest.TestCase):
         self.assertFalse(torch.equal(before_rec, model.reconcile_in.weight))
         self.assertIn("forward_accuracy", history[0])
         self.assertIn("valid_predecessor_rate", history[0])
+
+    def test_checkpoint_roundtrip_and_incompatible_rejection(self):
+        torch.manual_seed(7)
+        model = ReverseLifeReconciler(
+            channels=8, guess_blocks=2, reconcile_blocks=1
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ckpt_path = os.path.join(tmpdir, "model.pt")
+            save_checkpoint(model, ckpt_path, config={"epochs": 5})
+            loaded, cfg = load_checkpoint(ckpt_path)
+            self.assertEqual(loaded.channels, 8)
+            self.assertEqual(loaded.guess_blocks, 2)
+            self.assertEqual(loaded.reconcile_blocks, 1)
+            self.assertEqual(cfg["epochs"], 5)
+            for key, tensor in model.state_dict().items():
+                torch.testing.assert_close(loaded.state_dict()[key], tensor)
+
+            # Overwriting the same checkpoint file succeeds atomically.
+            save_checkpoint(loaded, ckpt_path, config={"epochs": 10})
+            _, cfg2 = load_checkpoint(ckpt_path)
+            self.assertEqual(cfg2["epochs"], 10)
+
+            # Incompatible legacy checkpoint raises a clear ValueError.
+            legacy_path = os.path.join(tmpdir, "legacy.pt")
+            torch.save(
+                {"model_state_dict": {}, "config": {"channels": 64, "blocks": 3}},
+                legacy_path,
+            )
+            with self.assertRaises(ValueError):
+                load_checkpoint(legacy_path)
 
     def test_loss_has_finite_gradients_for_extreme_logits(self):
         logits = torch.full((2, 1, 5, 5), -100.0, requires_grad=True)
