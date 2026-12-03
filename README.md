@@ -22,12 +22,14 @@ How `ReverseLifeReconciler` solves this:
    batch of strictly useful flips (`delta_e < 0`) each round, prioritized by the
    neural reconciler.
 4. **Neural guess & local-minimum reconciliation (`reconcile`):** A trained
-   neural flip reconciler inspects signed forward errors, `delta_e`, useful and
-   neutral flip masks, 3x3/5x5 error density, and Conway neighbor-count regimes
-   (`n = 1, 2, 3, >= 4`). When single-pixel useful flips stall, it restricts
-   coordinated multi-pixel and tabu-protected escape flips strictly to active
-   3x3 error neighborhoods and locks escape flips during the following
-   useful-flip cascade so neighboring cells reconcile.
+   neural flip reconciler—supervised on localized 5x5 patch-corrupted local
+   minima with error-zone loss weighting—inspects signed forward errors,
+   `delta_e`, useful and neutral flip masks, 3x3/5x5 error density, and Conway
+   neighbor-count regimes (`n = 1, 2, 3, >= 4`). When single-pixel useful flips
+   stall, it proposes coordinated flips in active 3x3/5x5 error zones, locks
+   escape flips during the following useful-flip cascade, and applies targeted
+   5x5 neural patch ruin-and-recreate around stubborn residual errors without
+   disturbing already-valid regions.
 
 ```powershell
 python -m venv .venv
@@ -60,8 +62,8 @@ test boards, 48 channels):
 | Original 3-layer CNN | 70.64% | 0.0% | 29.36 |
 | Single-pass Residual CNN | 76.04% | 0.0% | 23.96 |
 | `ReverseLifeReconciler` (initial guess only) | 75.87% | 0.0% | 24.13 |
-| `ReverseLifeReconciler` (96 steps, 8 restarts) | 98.30% | 24.0% | 1.70 |
-| `ReverseLifeReconciler` (120 steps, 16 restarts) | 98.74% | 33.0% | 1.27 |
+| `ReverseLifeReconciler` (96 steps, 8 restarts) | 98.71% | 35.5% | 1.29 |
+| `ReverseLifeReconciler` (120 steps, 16 restarts) | 99.07% | 50.0% | 0.94 |
 
 Run focused unit tests with:
 ```powershell

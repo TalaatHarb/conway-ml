@@ -91,6 +91,25 @@ def local_flip_deltas(candidate, target):
     return forward, err_cur, delta_e, neighbors
 
 
+def sample_local_patch_corruption(board, num_patches=2, flip_prob=0.40):
+    """Corrupt 5x5 circular patches to synthesize realistic local-error clusters."""
+    batch_size, _, height, width = board.shape
+    device = board.device
+    corrupted = board.clone()
+    batch_indices = torch.arange(batch_size, device=device)
+    for _ in range(num_patches):
+        centers = torch.zeros_like(board)
+        rows = torch.randint(0, height, (batch_size,), device=device)
+        cols = torch.randint(0, width, (batch_size,), device=device)
+        centers[batch_indices, 0, rows, cols] = 1.0
+        patch = F.max_pool2d(
+            F.pad(centers, (2, 2, 2, 2), mode="circular"), kernel_size=5, stride=1
+        )
+        flip = (patch > 0.5) & (torch.rand_like(board) < flip_prob)
+        corrupted = torch.where(flip, 1.0 - corrupted, corrupted)
+    return corrupted
+
+
 def reconcile_useful_flips(
     candidate, target, flip_priority=None, locked_mask=None, max_rounds=16
 ):
@@ -263,6 +282,7 @@ class ReverseLifeReconciler(nn.Module):
                 x = torch.where(is_first, x_det, x_samp)
             cached_priority = self.flip_logits(x, y_exp)[0].sigmoid()
         else:
+            init_probs = torch.full_like(y_exp, 0.3)
             x = (torch.rand_like(y_exp) < 0.3).float()
             cached_priority = torch.full_like(x, 0.5)
 
@@ -295,6 +315,7 @@ class ReverseLifeReconciler(nn.Module):
             act_idx = active_mask.nonzero(as_tuple=False).squeeze(-1)
             x_act = x[act_idx]
             y_act = y_exp[act_idx]
+            p0_act = init_probs[act_idx]
             tabu_act = tabu[act_idx]
             stag_act = stagnation[act_idx]
             best_err_act = best_err[act_idx]
@@ -303,19 +324,26 @@ class ReverseLifeReconciler(nn.Module):
             _, err_cur, delta_e, _ = local_flip_deltas(x_act, y_act)
             err_sum = err_cur.flatten(1).sum(dim=1)
 
-            if use_neural and (step % 6 == 0):
+            if use_neural and (step % 5 == 0):
                 f_logits, _, _ = self.flip_logits(x_act, y_act)
                 cached_priority[act_idx] = f_logits.sigmoid()
             f_act = cached_priority[act_idx]
 
-            # Coordinated multi-pixel neural reconciliation within active 3x3 error zones.
-            if use_neural and (step % 12 == 0):
-                near_err = (err_cur + neighbor_counts(err_cur)) > 0.5
-                neural_flips = near_err & (f_act > 0.55)
+            # Coordinated multi-pixel neural patch proposals inside 5x5 error zones.
+            if use_neural and (step % 10 == 0):
+                near_5x5 = (
+                    F.max_pool2d(
+                        F.pad(err_cur, (2, 2, 2, 2), mode="circular"),
+                        kernel_size=5,
+                        stride=1,
+                    )
+                    > 0.5
+                )
+                neural_flips = near_5x5 & (f_act > 0.45)
                 if neural_flips.any():
                     x_try = torch.where(neural_flips, 1.0 - x_act, x_act)
                     x_try = reconcile_useful_flips(
-                        x_try, y_act, flip_priority=f_act, max_rounds=8
+                        x_try, y_act, flip_priority=f_act, max_rounds=10
                     )
                     _, e_try, _, _ = local_flip_deltas(x_try, y_act)
                     e_try_sum = e_try.flatten(1).sum(dim=1)
@@ -335,18 +363,23 @@ class ReverseLifeReconciler(nn.Module):
                         )
                         _, err_cur, delta_e, _ = local_flip_deltas(x_act, y_act)
 
-            # Tabu-protected escape flip restricted to active 3x3 error neighborhoods.
-            near_err = (err_cur + neighbor_counts(err_cur)) > 0.5
-            max_de = torch.where(
-                stag_act > 6,
-                torch.full_like(err_sum, 3.5),
-                torch.full_like(err_sum, 2.5),
-            ).view(-1, 1, 1, 1)
-            eligible = near_err & (delta_e <= max_de)
+            # Active-zone escape flip without hard delta_e cutoffs that stall +3 traps.
+            near_3x3 = (err_cur + neighbor_counts(err_cur)) > 0.5
+            near_5x5 = (
+                F.max_pool2d(
+                    F.pad(err_cur, (2, 2, 2, 2), mode="circular"),
+                    kernel_size=5,
+                    stride=1,
+                )
+                > 0.5
+            )
+            eligible = torch.where(
+                (stag_act > 4).view(-1, 1, 1, 1), near_5x5, near_3x3
+            )
 
-            noise = torch.rand_like(x_act) * 0.6
+            noise = torch.rand_like(x_act) * 0.65
             move_score = (
-                f_act * 1.8 - delta_e * 0.65 - tabu_act * 1.5 + noise + tie_break
+                f_act * 2.2 - delta_e * 0.65 - tabu_act * 1.5 + noise + tie_break
             )
             masked = torch.where(
                 eligible, move_score, torch.full_like(move_score, -1e9)
@@ -383,13 +416,54 @@ class ReverseLifeReconciler(nn.Module):
             )
             tabu_act = torch.clamp(tabu_act * 0.65 + chosen.float(), 0.0, 3.0)
 
-            drifted = (new_err_sum > best_err_act + 4) | (stag_act > 16)
-            if drifted.any():
-                x_act = torch.where(drifted.view(-1, 1, 1, 1), best_x_act, x_act)
-                stag_act = torch.where(drifted, torch.zeros_like(stag_act), stag_act)
-                tabu_act = torch.where(
-                    drifted.view(-1, 1, 1, 1), tabu_act * 0.25, tabu_act
+            # Targeted 5x5 local patch ruin-and-recreate around stubborn errors.
+            needs_lns = (new_err_sum > best_err_act + 5) | (stag_act >= 10)
+            if needs_lns.any():
+                lns_idx = needs_lns.nonzero(as_tuple=False).squeeze(-1)
+                bx_lns = best_x_act[lns_idx]
+                y_lns = y_act[lns_idx]
+                _, best_e_map, _, _ = local_flip_deltas(bx_lns, y_lns)
+                patch_5x5 = (
+                    F.max_pool2d(
+                        F.pad(best_e_map, (2, 2, 2, 2), mode="circular"),
+                        kernel_size=5,
+                        stride=1,
+                    )
+                    > 0.5
                 )
+                if use_neural:
+                    f_best, _, _ = self.flip_logits(bx_lns, y_lns)
+                    p_flip_best = f_best.sigmoid()
+                    resample_mask = patch_5x5 & (
+                        torch.rand_like(bx_lns) < (0.25 + 0.55 * p_flip_best)
+                    )
+                    sampled_vals = torch.bernoulli(p0_act[lns_idx].clamp(0.1, 0.9))
+                    direct_flip = torch.rand_like(bx_lns) < 0.5
+                    perturbed = torch.where(
+                        resample_mask,
+                        torch.where(direct_flip, 1.0 - bx_lns, sampled_vals),
+                        bx_lns,
+                    )
+                else:
+                    resample_mask = patch_5x5 & (torch.rand_like(bx_lns) < 0.35)
+                    perturbed = torch.where(resample_mask, 1.0 - bx_lns, bx_lns)
+
+                rebuilt = reconcile_useful_flips(
+                    perturbed,
+                    y_lns,
+                    flip_priority=f_act[lns_idx] if use_neural else None,
+                    max_rounds=12,
+                )
+                x_act[lns_idx] = rebuilt
+                _, e_reb, _, _ = local_flip_deltas(rebuilt, y_lns)
+                e_reb_sum = e_reb.flatten(1).sum(dim=1)
+                imp = e_reb_sum < best_err_act[lns_idx]
+                if imp.any():
+                    imp_idx = lns_idx[imp]
+                    best_x_act[imp_idx] = x_act[imp_idx]
+                    best_err_act[imp_idx] = e_reb_sum[imp]
+                stag_act[lns_idx] = 0
+                tabu_act[lns_idx] = 0.0
 
             x[act_idx] = x_act
             best_x[act_idx] = best_x_act
@@ -524,33 +598,52 @@ def train_model(
             )
 
             with torch.no_grad():
-                rates = torch.empty(
-                    (next_grid.size(0), 1, 1, 1), device=device
-                ).uniform_(0.02, 0.20)
-                corrupt_mask = (torch.rand_like(current_grid) < rates).float()
-                corrupted = (current_grid - corrupt_mask).abs()
+                patch_corrupt = sample_local_patch_corruption(current_grid)
+                patch_minima = reconcile_useful_flips(
+                    patch_corrupt, next_grid, max_rounds=8
+                )
                 post_flip = reconcile_useful_flips(
                     (guess_logits.detach().sigmoid() > 0.5).float(),
                     next_grid,
                     max_rounds=8,
                 )
 
-            flip_corrupt, _, _ = model.flip_logits(corrupted, next_grid)
-            loss_corrupt = F.binary_cross_entropy_with_logits(
-                flip_corrupt, (corrupted != current_grid).float()
+            flip_patch, err_patch, _ = model.flip_logits(patch_minima, next_grid)
+            near_patch = F.max_pool2d(
+                F.pad(err_patch, (2, 2, 2, 2), mode="circular"),
+                kernel_size=5,
+                stride=1,
             )
+            loss_patch = (
+                F.binary_cross_entropy_with_logits(
+                    flip_patch,
+                    (patch_minima != current_grid).float(),
+                    reduction="none",
+                )
+                * (1.0 + 4.0 * near_patch)
+            ).mean()
 
-            flip_guess, _, _ = model.flip_logits(post_flip, next_grid)
+            flip_guess, err_guess, _ = model.flip_logits(post_flip, next_grid)
+            near_guess = F.max_pool2d(
+                F.pad(err_guess, (2, 2, 2, 2), mode="circular"),
+                kernel_size=5,
+                stride=1,
+            )
             p_flip = flip_guess.sigmoid()
             soft_repaired = post_flip * (1.0 - p_flip) + (1.0 - post_flip) * p_flip
-            loss_repair = 0.5 * F.binary_cross_entropy_with_logits(
-                flip_guess, (post_flip != current_grid).float()
-            ) + F.binary_cross_entropy(
+            loss_repair = 0.5 * (
+                F.binary_cross_entropy_with_logits(
+                    flip_guess,
+                    (post_flip != current_grid).float(),
+                    reduction="none",
+                )
+                * (1.0 + 4.0 * near_guess)
+            ).mean() + F.binary_cross_entropy(
                 life_probabilities(soft_repaired).clamp(1e-6, 1 - 1e-6),
                 next_grid,
             )
 
-            loss = loss_guess + loss_corrupt + loss_repair
+            loss = loss_guess + loss_patch + loss_repair
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             optimizer.step()

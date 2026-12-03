@@ -13,6 +13,7 @@ from main import (
     next_state,
     reconcile_useful_flips,
     reverse_loss,
+    sample_local_patch_corruption,
     train_model,
 )
 
@@ -120,6 +121,15 @@ class ReverseLifeTests(unittest.TestCase):
                 atol=2e-6,
                 rtol=1e-5,
             )
+
+    def test_sample_local_patch_corruption_is_binary_and_localized(self):
+        torch.manual_seed(7)
+        board = torch.zeros((4, 1, 10, 10))
+        corrupted = sample_local_patch_corruption(board, num_patches=1, flip_prob=1.0)
+        self.assertEqual(corrupted.shape, board.shape)
+        self.assertTrue(((corrupted == 0) | (corrupted == 1)).all())
+        # One 5x5 patch on a 10x10 board flips exactly 25 cells.
+        self.assertTrue((corrupted.flatten(1).sum(dim=1) == 25).all())
 
     def test_reconcile_finds_exact_predecessor_for_blinker(self):
         torch.manual_seed(7)
